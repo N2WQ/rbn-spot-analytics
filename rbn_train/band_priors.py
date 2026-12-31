@@ -15,7 +15,7 @@ from typing import Dict, List, Optional, Tuple
 import json
 import logging
 
-from rbn_train.types import FinalCluster
+from rbn_train.types import LabeledCluster
 from rbn_train.confusion import Alphabet, normalize_call
 
 
@@ -97,13 +97,13 @@ class SegmentPriors:
 
 
 def compute_band_priors(
-    final_clusters: List[FinalCluster],
+    refined_clusters: List[LabeledCluster],
     alphabet: Optional[Alphabet] = None
 ) -> BandPriors:
-    """Compute band-specific callsign priors from final clusters.
+    """Compute band-specific callsign priors from refined clusters.
 
     Args:
-        final_clusters: List of FinalCluster objects with true_call_final
+        refined_clusters: List of LabeledCluster objects with true_call_final
         alphabet: Optional alphabet for callsign normalization
 
     Returns:
@@ -113,18 +113,18 @@ def compute_band_priors(
     by_band: Dict[str, Dict[str, int]] = {}
     bands_seen = set()
 
-    for fc in final_clusters:
-        if fc.true_call_final is None:
+    for labeled_cluster in refined_clusters:
+        if labeled_cluster.true_call_final is None:
             continue
 
         # Normalize callsign if alphabet provided
         if alphabet:
-            call = normalize_call(fc.true_call_final, alphabet)
+            call = normalize_call(labeled_cluster.true_call_final, alphabet)
         else:
-            call = fc.true_call_final.upper()
+            call = labeled_cluster.true_call_final.upper()
 
         # Get band from cluster key
-        band = fc.cluster.key.band
+        band = labeled_cluster.cluster.key.band
         bands_seen.add(band)
 
         # Update global counts
@@ -175,14 +175,14 @@ def get_segment_for_freq(
 
 
 def compute_segment_priors(
-    final_clusters: List[FinalCluster],
+    refined_clusters: List[LabeledCluster],
     segment_definitions: Optional[Dict[str, List[Tuple[float, float, str]]]] = None,
     alphabet: Optional[Alphabet] = None
 ) -> SegmentPriors:
-    """Compute frequency segment callsign priors from final clusters.
+    """Compute frequency segment callsign priors from refined clusters.
 
     Args:
-        final_clusters: List of FinalCluster objects with true_call_final
+        refined_clusters: List of LabeledCluster objects with true_call_final
         segment_definitions: Optional custom segment definitions (uses defaults if None)
         alphabet: Optional alphabet for callsign normalization
 
@@ -207,19 +207,19 @@ def compute_segment_priors(
 
     segments_used = set()
 
-    for fc in final_clusters:
-        if fc.true_call_final is None:
+    for labeled_cluster in refined_clusters:
+        if labeled_cluster.true_call_final is None:
             continue
 
         # Normalize callsign if alphabet provided
         if alphabet:
-            call = normalize_call(fc.true_call_final, alphabet)
+            call = normalize_call(labeled_cluster.true_call_final, alphabet)
         else:
-            call = fc.true_call_final.upper()
+            call = labeled_cluster.true_call_final.upper()
 
         # Get band and average frequency
-        band = fc.cluster.key.band
-        spots = fc.cluster.spots
+        band = labeled_cluster.cluster.key.band
+        spots = labeled_cluster.cluster.spots
         if not spots:
             continue
 

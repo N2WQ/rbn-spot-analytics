@@ -37,6 +37,8 @@ import tarfile
 import tempfile
 import shutil
 import logging
+import sys
+import time
 from pathlib import Path
 from typing import List, Optional
 from datetime import datetime
@@ -352,6 +354,46 @@ def _detect_separator(path: Path) -> str:
         return 'whitespace'  # Default to whitespace
 
 
+def _format_elapsed(seconds: float) -> str:
+    """Format elapsed seconds as MM:SS or HH:MM:SS."""
+    total_seconds = max(0, int(seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _build_load_progress_line(
+    file_idx: int,
+    total_files: int,
+    file_name: str,
+    chunk_count: int,
+    file_spots: int,
+    total_spots: int,
+    elapsed_seconds: float,
+    spinner_char: str,
+) -> str:
+    """Build a human-readable progress line for long-running spot loading."""
+    safe_total_files = max(1, total_files)
+    completed_files = max(0, min(file_idx - 1, safe_total_files))
+    completion_fraction = completed_files / safe_total_files
+    percent_complete = 100.0 * completion_fraction
+
+    bar_width = 20
+    filled = int(completion_fraction * bar_width)
+    bar = "#" * filled + "-" * (bar_width - filled)
+
+    rate = total_spots / elapsed_seconds if elapsed_seconds > 0 else 0.0
+
+    return (
+        f"[{bar}] {percent_complete:5.1f}% | file {file_idx}/{total_files} | "
+        f"{spinner_char} {file_name} chunk {chunk_count} | "
+        f"file spots {file_spots:,} | total spots {total_spots:,} | "
+        f"{rate:,.0f} spots/s | elapsed {_format_elapsed(elapsed_seconds)}"
+    )
+
+
 def load_spots(paths: List[Path], config: AnalysisConfig) -> List[Spot]:
     """Load and validate RBN spots from CSV files with memory-efficient processing.
     
@@ -393,6 +435,13 @@ def load_spots(paths: List[Path], config: AnalysisConfig) -> List[Spot]:
     """
     all_spots = []
     total_files = len(paths)
+    total_spots_loaded = 0
+    progress_start = time.monotonic()
+    last_heartbeat_log = progress_start
+    spinner_chars = "|/-\\"
+    spinner_idx = 0
+    has_tty_progress = bool(sys.stderr and sys.stderr.isatty())
+    progress_line_active = False
     
     logger.info(f"Starting to load spots from {total_files} files")
     
@@ -417,7 +466,7 @@ def load_spots(paths: List[Path], config: AnalysisConfig) -> List[Spot]:
                     path,
                     chunksize=100_000,  # Process 100k rows at a time
                     sep=r'\s+',         # RBN uses whitespace separation
-                    engine='python'     # Needed for regex separator
+                    engine='c'
                 )
             
             chunk_count = 0
@@ -428,14 +477,43 @@ def load_spots(paths: List[Path], config: AnalysisConfig) -> List[Spot]:
                 spots_from_chunk = _process_chunk(chunk, config, path, chunk_num)
                 all_spots.extend(spots_from_chunk)
                 file_spots += len(spots_from_chunk)
+                total_spots_loaded += len(spots_from_chunk)
+
+                # Show active progress updates while loading large files.
+                now = time.monotonic()
+                progress_line = _build_load_progress_line(
+                    file_idx=file_idx,
+                    total_files=total_files,
+                    file_name=path.name,
+                    chunk_count=chunk_count,
+                    file_spots=file_spots,
+                    total_spots=total_spots_loaded,
+                    elapsed_seconds=now - progress_start,
+                    spinner_char=spinner_chars[spinner_idx % len(spinner_chars)],
+                )
+                spinner_idx += 1
+
+                if has_tty_progress:
+                    print(f"\r{progress_line:<180}", end="", file=sys.stderr, flush=True)
+                    progress_line_active = True
+                elif now - last_heartbeat_log >= 60:
+                    # Non-interactive fallback (e.g., redirected logs, services).
+                    logger.info(progress_line)
+                    last_heartbeat_log = now
                 
                 # Log progress for large files
                 if chunk_count % 10 == 0:
                     logger.debug(f"  Processed {chunk_count} chunks, {file_spots} valid spots so far")
             
+            if progress_line_active:
+                print(file=sys.stderr, flush=True)
+                progress_line_active = False
             logger.info(f"  Loaded {file_spots} valid spots from {chunk_count} chunks")
                 
         except Exception as e:
+            if progress_line_active:
+                print(file=sys.stderr, flush=True)
+                progress_line_active = False
             logger.warning(f"Error processing file {path}: {e}")
             logger.debug(f"Continuing with remaining files...")
             continue
@@ -530,16 +608,112 @@ def _process_chunk(chunk: pd.DataFrame, config: AnalysisConfig,
     if not has_frequency:
         logger.warning(f"Chunk {chunk_num} in {path.name} missing frequency column (freq_hz or freq_khz)")
         return []
+
+    # Small chunks are faster with straightforward row-wise handling.
+    if len(chunk) < 5_000:
+        spots: List[Spot] = []
+        for _, row in chunk.iterrows():
+            spot = normalize_spot(row, config)
+            if spot is not None:
+                spots.append(spot)
+
+        valid_spots = len(spots)
+        total_rows = len(chunk)
+        filtered_out = total_rows - valid_spots
+        logger.debug(f"Chunk {chunk_num}: {valid_spots}/{total_rows} spots valid ({filtered_out} filtered out)")
+        return spots
     
-    # Process each row in the chunk
-    spots = []
-    valid_spots = 0
-    
-    for idx, row in chunk.iterrows():
-        spot = normalize_spot(row, config)
-        if spot is not None:
-            spots.append(spot)
-            valid_spots += 1
+    # Vectorized normalization/filtering to reduce Python-level row overhead.
+    # We only materialize Spot objects for rows that pass all filters.
+    timestamps = pd.to_datetime(
+        chunk['timestamp'],
+        format='%m/%d/%Y %H:%M',
+        utc=True,
+        errors='coerce',
+    )
+    missing_ts = timestamps.isna()
+    if missing_ts.any():
+        timestamps.loc[missing_ts] = pd.to_datetime(
+            chunk.loc[missing_ts, 'timestamp'],
+            utc=True,
+            errors='coerce',
+        )
+
+    # A blank cell is a missing value. Skip its row here: depending on the pandas
+    # version, astype(str) keeps it missing or turns it into the text 'nan'.
+    has_text = chunk[['mode', 'dx_call', 'skimmer', 'band']].notna().all(axis=1)
+
+    raw_mode = chunk['mode'].astype(str)
+    raw_dx_call = chunk['dx_call'].astype(str)
+    raw_skimmer = chunk['skimmer'].astype(str)
+    raw_band = chunk['band'].astype(str)
+
+    mode = raw_mode.str.upper().str.strip()
+    dx_call = raw_dx_call.str.upper().str.strip()
+    skimmer = raw_skimmer.str.strip()
+    band = raw_band.str.strip()
+
+    snr_db = pd.to_numeric(chunk['snr_db'], errors='coerce')
+
+    freq_hz_present = pd.Series(False, index=chunk.index)
+    parsed_freq_hz = pd.Series(float('nan'), index=chunk.index)
+    invalid_freq_hz_parse = pd.Series(False, index=chunk.index)
+    if 'freq_hz' in chunk.columns:
+        raw_freq_hz = chunk['freq_hz']
+        freq_hz_present = ~pd.isna(raw_freq_hz)
+        parsed_freq_hz = pd.to_numeric(raw_freq_hz, errors='coerce')
+        invalid_freq_hz_parse = freq_hz_present & parsed_freq_hz.isna()
+
+    parsed_freq_khz = pd.Series(float('nan'), index=chunk.index)
+    if 'freq_khz' in chunk.columns:
+        parsed_freq_khz = pd.to_numeric(chunk['freq_khz'], errors='coerce') * 1000.0
+
+    freq_hz = parsed_freq_hz.where(freq_hz_present, parsed_freq_khz)
+
+    valid_mask = (
+        has_text
+        & (~timestamps.isna())
+        & (~invalid_freq_hz_parse)
+        & (~freq_hz.isna())
+        & (freq_hz > 0)
+        & (mode != '')
+        & (dx_call != '')
+        & (skimmer != '')
+        & (band != '')
+        & (~snr_db.isna())
+        & (mode.isin(config.modes))
+        & (dx_call.str.len().between(config.min_call_length, config.max_call_length))
+        & (snr_db >= config.min_snr_db)
+    )
+
+    filtered = pd.DataFrame(
+        {
+            'timestamp': timestamps,
+            'freq_hz': freq_hz,
+            'band': band,
+            'mode': mode,
+            'skimmer': skimmer,
+            'dx_call': dx_call,
+            'snr_db': snr_db,
+        }
+    )
+    filtered = filtered.loc[valid_mask]
+
+    spots: List[Spot] = []
+    for row in filtered.itertuples(index=False):
+        spots.append(
+            Spot(
+                timestamp=row.timestamp.to_pydatetime(),
+                freq_hz=float(row.freq_hz),
+                band=sys.intern(row.band),
+                mode=sys.intern(row.mode),
+                skimmer=sys.intern(row.skimmer),
+                dx_call=row.dx_call,
+                snr_db=float(row.snr_db),
+            )
+        )
+
+    valid_spots = len(spots)
     
     # Log processing statistics for this chunk
     total_rows = len(chunk)
@@ -649,11 +823,16 @@ def normalize_spot(row: pd.Series, config: AnalysisConfig) -> Optional[Spot]:
         return None
     
     # Validate frequency is positive
-    if freq_hz <= 0:
+    if pd.isna(freq_hz) or freq_hz <= 0:
         logger.debug(f"Invalid frequency: {freq_hz}")
         return None
     
     # STEP 3: Normalize and validate string fields
+    # A blank cell is read as a missing value, which str() would turn into 'nan'.
+    if any(pd.isna(row[field]) for field in ('mode', 'dx_call', 'skimmer', 'band')):
+        logger.debug("Missing text field")
+        return None
+
     try:
         # Mode: uppercase and strip (CW, RTTY, SSB, etc.)
         mode = str(row['mode']).upper().strip()
@@ -689,6 +868,9 @@ def normalize_spot(row: pd.Series, config: AnalysisConfig) -> Optional[Spot]:
     except (ValueError, TypeError):
         logger.debug(f"Invalid SNR value: {row['snr_db']}")
         return None
+    if pd.isna(snr_db):
+        logger.debug("Missing SNR value")
+        return None
     
     # STEP 5: Apply configuration-based filters
     
@@ -708,6 +890,11 @@ def normalize_spot(row: pd.Series, config: AnalysisConfig) -> Optional[Spot]:
     if snr_db < config.min_snr_db:
         logger.debug(f"SNR {snr_db} below threshold {config.min_snr_db}")
         return None
+
+    # Deduplicate low-cardinality strings to reduce resident memory.
+    mode = sys.intern(mode)
+    band = sys.intern(band)
+    skimmer = sys.intern(skimmer)
     
     # STEP 6: Create and return validated Spot object
     try:

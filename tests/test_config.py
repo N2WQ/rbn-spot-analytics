@@ -27,14 +27,14 @@ def test_default_snr_bands():
 
 
 def test_default_modes():
-    """Test that None modes becomes ["CW", "RTTY", "SSB"].
+    """Test that None modes becomes ["CW", "RTTY"], the modes RBN reports.
     
     Validates: Requirements 9.3
     """
     config = AnalysisConfig(modes=None)
     finalized = finalize_config(config)
     
-    expected = ["CW", "RTTY", "SSB"]
+    expected = ["CW", "RTTY"]
     assert finalized.modes == expected
 
 

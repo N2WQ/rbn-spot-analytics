@@ -1,6 +1,7 @@
 """Command-line interface for RBN analysis."""
 
 import argparse
+import gc
 import logging
 from pathlib import Path
 import sys
@@ -8,10 +9,11 @@ import sys
 from rbn_train.config import load_config, finalize_config, validate_config, AnalysisConfig
 from rbn_train.io import resolve_input_paths, load_spots
 from rbn_train.clustering import build_micro_clusters, label_provisional_truth, label_provisional_truth_parallel
-from rbn_train.stability import build_stability_bins, compute_stable_calls, refine_truth, refine_truth_parallel
+from rbn_train.stability import build_stability_bins, compute_stable_calls, refine_truth_parallel
 from rbn_train.confusion import build_confusion_and_priors, build_confusion_and_priors_parallel, export_confusion_model
 from rbn_train.priors import export_priors
 from rbn_train.reliability import (
+    CW_NEAR_MISS_FILE,
     compute_spotter_reliability,
     compute_spotter_reliability_parallel,
     export_spotter_reliability,
@@ -116,16 +118,21 @@ def run_pipeline(args: argparse.Namespace) -> None:
         # Load spots
         logger.info("Loading spots from CSV files...")
         spots = load_spots(paths, config)
-        logger.info(f"Loaded {len(spots)} spots")
+        num_spots = len(spots)
+        logger.info(f"Loaded {num_spots} spots")
         
-        if len(spots) == 0:
+        if num_spots == 0:
             logger.warning("No spots loaded. Exiting.")
             return
         
         # Pass A: Build micro-clusters
         logger.info("Building micro-clusters...")
         clusters = build_micro_clusters(spots, config)
-        logger.info(f"Created {len(clusters)} micro-clusters")
+        num_clusters = len(clusters)
+        logger.info(f"Created {num_clusters} micro-clusters")
+        # Spots are no longer needed once clustering is complete.
+        del spots
+        gc.collect()
         
         # Pass A: Label provisional truth
         logger.info("Determining provisional truth...")
@@ -134,6 +141,9 @@ def run_pipeline(args: argparse.Namespace) -> None:
         )
         provisional_count = sum(1 for lc in labeled_clusters if lc.provisional_true_call is not None)
         logger.info(f"Assigned provisional truth to {provisional_count}/{len(labeled_clusters)} clusters")
+        # Cluster list is fully represented by labeled_clusters after this point.
+        del clusters
+        gc.collect()
         
         # Pass B: Build stability bins
         logger.info("Building stability bins...")
@@ -148,16 +158,20 @@ def run_pipeline(args: argparse.Namespace) -> None:
         
         # Pass B: Refine truth
         logger.info("Refining final truth...")
-        final_clusters = refine_truth_parallel(
+        refined_clusters = refine_truth_parallel(
             labeled_clusters, stable_bins, config, workers=workers, chunk_size=chunk_size
         )
-        final_count = sum(1 for fc in final_clusters if fc.true_call_final is not None)
-        logger.info(f"Assigned final truth to {final_count}/{len(final_clusters)} clusters")
+        final_count = sum(1 for lc in refined_clusters if lc.true_call_final is not None)
+        logger.info(f"Assigned final truth to {final_count}/{len(refined_clusters)} clusters")
+        # Stability bins are no longer needed once final truth has been assigned.
+        del stability_bins
+        del stable_bins
+        gc.collect()
         
         # Pass C: Build confusion model and priors
         logger.info("Building confusion model and priors...")
         confusion, priors, alphabet = build_confusion_and_priors_parallel(
-            final_clusters, config, workers=workers, chunk_size=chunk_size
+            refined_clusters, config, workers=workers, chunk_size=chunk_size
         )
         logger.info(f"Generated confusion model with {len(alphabet.chars)} characters")
         logger.info(f"Generated priors for {len(priors.counts)} callsigns")
@@ -184,7 +198,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
         if config.output_spotter_reliability:
             logger.info("Computing spotter reliability...")
             reliability = compute_spotter_reliability_parallel(
-                final_clusters,
+                refined_clusters,
                 min_spots=config.min_spotter_spots,
                 compute_by_band=True,
                 compute_by_mode=True,
@@ -214,11 +228,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
                 mode_counts = export_spotter_reliability_by_mode(reliability, output_dir)
                 for mode in mode_counts:
                     output_files.append(output_dir / f"spotter_reliability_{mode.lower()}.txt")
+                if "CW" in mode_counts:
+                    output_files.append(output_dir / CW_NEAR_MISS_FILE)
 
         # Extended Analysis: Band Priors
         if config.output_band_priors:
             logger.info("Computing band-specific priors...")
-            band_priors = compute_band_priors(final_clusters, alphabet)
+            band_priors = compute_band_priors(refined_clusters, alphabet)
 
             # Export JSON format
             band_priors_path = output_dir / "band_priors.json"
@@ -236,7 +252,7 @@ def run_pipeline(args: argparse.Namespace) -> None:
         # Extended Analysis: Segment Priors
         if config.output_segment_priors:
             logger.info("Computing frequency segment priors...")
-            segment_priors = compute_segment_priors(final_clusters, alphabet=alphabet)
+            segment_priors = compute_segment_priors(refined_clusters, alphabet=alphabet)
 
             # Export JSON format
             segment_priors_path = output_dir / "segment_priors.json"
@@ -244,12 +260,17 @@ def run_pipeline(args: argparse.Namespace) -> None:
             export_segment_priors(segment_priors, segment_priors_path)
             output_files.append(segment_priors_path)
 
+        # Downstream analytics no longer need cluster payloads after output generation.
+        del labeled_clusters
+        del refined_clusters
+        gc.collect()
+
         # Summary statistics
         logger.info("=" * 60)
         logger.info("ANALYSIS COMPLETE")
         logger.info("=" * 60)
-        logger.info(f"Total spots processed: {len(spots)}")
-        logger.info(f"Micro-clusters created: {len(clusters)}")
+        logger.info(f"Total spots processed: {num_spots}")
+        logger.info(f"Micro-clusters created: {num_clusters}")
         logger.info(f"Clusters with provisional truth: {provisional_count}")
         logger.info(f"Clusters with final truth: {final_count}")
         logger.info(f"Unique callsigns in priors: {len(priors.counts)}")

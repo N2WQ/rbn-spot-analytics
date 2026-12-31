@@ -17,10 +17,12 @@ from typing import Dict, List, Optional, Tuple
 import json
 import logging
 
-from rbn_train.types import FinalCluster
+from rbn_train.types import LabeledCluster
 
 
 logger = logging.getLogger(__name__)
+
+CW_NEAR_MISS_FILE = "spotter_reliability_cw_near_miss.txt"
 
 
 @dataclass
@@ -122,18 +124,18 @@ def levenshtein_distance_fast(a: str, b: str, max_dist: int = 2) -> int:
 
 
 def compute_spotter_reliability(
-    final_clusters: List[FinalCluster],
+    refined_clusters: List[LabeledCluster],
     min_spots: int = 100,
     compute_by_band: bool = True,
     compute_by_mode: bool = True
 ) -> SpotterReliability:
-    """Compute spotter reliability statistics from final clusters.
+    """Compute spotter reliability statistics from refined clusters.
 
     For each skimmer, compares decoded callsigns against inferred true callsigns
     to compute accuracy metrics.
 
     Args:
-        final_clusters: List of FinalCluster objects with true_call_final
+        refined_clusters: List of LabeledCluster objects with true_call_final
         min_spots: Minimum spots required for a skimmer to be included
         compute_by_band: Whether to compute band-specific statistics
         compute_by_mode: Whether to compute mode-specific statistics
@@ -149,15 +151,15 @@ def compute_spotter_reliability(
     clusters_processed = 0
     spots_processed = 0
 
-    for fc in final_clusters:
+    for labeled_cluster in refined_clusters:
         # Skip clusters without final truth
-        if fc.true_call_final is None:
+        if labeled_cluster.true_call_final is None:
             continue
 
         clusters_processed += 1
-        true_call = fc.true_call_final
+        true_call = labeled_cluster.true_call_final
 
-        for spot in fc.cluster.spots:
+        for spot in labeled_cluster.cluster.spots:
             spots_processed += 1
             skimmer = spot.skimmer
             decoded = spot.dx_call
@@ -372,7 +374,8 @@ def export_spotter_reliability_by_mode(
 
     Creates separate text files for each mode (e.g., spotter_reliability_cw.txt,
     spotter_reliability_rtty.txt) containing only skimmers with sufficient spots
-    in that specific mode.
+    in that specific mode. With CW data it also writes CW_NEAR_MISS_FILE, which
+    is not part of the returned counts.
 
     Args:
         reliability: SpotterReliability object with by_mode data
@@ -412,25 +415,76 @@ def export_spotter_reliability_by_mode(
         results[mode] = len(lines)
         logger.info(f"Exported {len(lines)} skimmers to {output_path} ({mode})")
 
+    if "CW" in reliability.by_mode:
+        export_cw_near_miss_scores(reliability, output_dir / CW_NEAR_MISS_FILE)
+
     return results
 
 
+def export_cw_near_miss_scores(reliability: SpotterReliability, output_path: Path) -> int:
+    """Export the CW scores that GoCluster uses with its established-call rule.
+
+    The score is right copies / (right copies + one-letter misses). Larger
+    mistakes are left out, because they are often another station on the same
+    frequency and not a bad copy.
+
+    Every skimmer with enough spots over all modes is listed. One without
+    enough CW spots, or with nothing to score, gets 1.0000: GoCluster would
+    otherwise fall back to its general score, which uses a different formula.
+
+    Args:
+        reliability: SpotterReliability object with by_mode data
+        output_path: Path to write text file
+
+    Returns:
+        Number of skimmers exported
+    """
+    min_spots = reliability.min_spots_threshold
+    cw = reliability.by_mode.get("CW", {})
+
+    scores = {}
+    for skimmer, stats in reliability.global_stats.items():
+        if stats.total < min_spots:
+            continue
+        cw_stats = cw.get(skimmer, SpotterStats())
+        scored = cw_stats.exact_matches + cw_stats.close_matches
+        if cw_stats.total >= min_spots and scored:
+            scores[skimmer] = round(cw_stats.exact_matches / scored, 4)
+        else:
+            scores[skimmer] = 1.0
+
+    with open(output_path, 'w', newline='\n') as f:
+        f.write("# Spotter reliability weights for CW: right copies / (right copies + one-letter misses)\n")
+        f.write("# Generated from RBN analysis\n")
+        f.write(f"# Lists skimmers with >= {min_spots} spots in all modes together\n")
+        f.write(f"# 1.0000 is also used for skimmers with fewer than {min_spots} CW spots, which have no score\n")
+        f.write("# Use only with GoCluster's call_correction.cw_established_call_enabled: true\n")
+        f.write("# First add the skimmers GoCluster already lists that are missing here (see README.md)\n")
+        f.write("# Format: SKIMMER RELIABILITY\n")
+        for skimmer, score in sorted(scores.items(), key=lambda x: (-x[1], x[0])):
+            f.write(f"{skimmer} {score:.4f}\n")
+
+    logger.info(f"Exported {len(scores)} skimmers to {output_path} (CW near-miss)")
+
+    return len(scores)
+
+
 # Worker function for parallel processing (must be at module level for pickling)
-def _compute_reliability_batch(args: Tuple[List[FinalCluster], dict]) -> Tuple[
+def _compute_reliability_batch(args: Tuple[List[LabeledCluster], dict]) -> Tuple[
     Dict[str, Dict[str, int]],  # global_stats
     Dict[str, Dict[str, Dict[str, int]]],  # by_band
     Dict[str, Dict[str, Dict[str, int]]],  # by_mode
 ]:
-    """Process a batch of final clusters for reliability computation.
+    """Process a batch of refined clusters for reliability computation.
 
     Args:
-        args: Tuple of (final_clusters, params_dict)
+        args: Tuple of (refined_clusters, params_dict)
 
     Returns:
         Tuple of (global_stats_dict, by_band_dict, by_mode_dict)
         Each stats dict has format: {skimmer: {total:, exact:, close:, busted:}}
     """
-    final_clusters, params = args
+    refined_clusters, params = args
     compute_by_band = params.get('compute_by_band', True)
     compute_by_mode = params.get('compute_by_mode', True)
 
@@ -444,13 +498,13 @@ def _compute_reliability_batch(args: Tuple[List[FinalCluster], dict]) -> Tuple[
             container[key] = {'total': 0, 'exact': 0, 'close': 0, 'busted': 0}
         return container[key]
 
-    for fc in final_clusters:
-        if fc.true_call_final is None:
+    for labeled_cluster in refined_clusters:
+        if labeled_cluster.true_call_final is None:
             continue
 
-        true_call = fc.true_call_final
+        true_call = labeled_cluster.true_call_final
 
-        for spot in fc.cluster.spots:
+        for spot in labeled_cluster.cluster.spots:
             skimmer = spot.skimmer
             decoded = spot.dx_call
             band = spot.band
@@ -512,7 +566,7 @@ def _merge_stats(stats1: Dict[str, int], stats2: Dict[str, int]) -> Dict[str, in
 
 
 def compute_spotter_reliability_parallel(
-    final_clusters: List[FinalCluster],
+    refined_clusters: List[LabeledCluster],
     min_spots: int = 100,
     compute_by_band: bool = True,
     compute_by_mode: bool = True,
@@ -524,7 +578,7 @@ def compute_spotter_reliability_parallel(
     Uses multiprocessing to distribute cluster processing across workers.
 
     Args:
-        final_clusters: List of FinalCluster objects with true_call_final
+        refined_clusters: List of LabeledCluster objects with true_call_final
         min_spots: Minimum spots required for a skimmer to be included
         compute_by_band: Whether to compute band-specific statistics
         compute_by_mode: Whether to compute mode-specific statistics
@@ -535,12 +589,12 @@ def compute_spotter_reliability_parallel(
         SpotterReliability object with computed statistics
     """
     # Sequential processing for single worker or empty input
-    if workers <= 1 or not final_clusters:
+    if workers <= 1 or not refined_clusters:
         return compute_spotter_reliability(
-            final_clusters, min_spots, compute_by_band, compute_by_mode
+            refined_clusters, min_spots, compute_by_band, compute_by_mode
         )
 
-    logger.info(f"Computing reliability for {len(final_clusters)} clusters with {workers} workers")
+    logger.info(f"Computing reliability for {len(refined_clusters)} clusters with {workers} workers")
 
     from concurrent.futures import ProcessPoolExecutor
 
@@ -550,10 +604,10 @@ def compute_spotter_reliability_parallel(
         'compute_by_mode': compute_by_mode,
     }
 
-    # Split final_clusters into batches
+    # Split refined clusters into batches
     batches = []
-    for i in range(0, len(final_clusters), chunk_size):
-        batch = final_clusters[i:i + chunk_size]
+    for i in range(0, len(refined_clusters), chunk_size):
+        batch = refined_clusters[i:i + chunk_size]
         batches.append((batch, params))
 
     logger.debug(f"Split into {len(batches)} batches of up to {chunk_size} clusters each")

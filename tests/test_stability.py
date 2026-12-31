@@ -527,3 +527,21 @@ def test_refine_truth_none_provisional():
     
     assert len(final_clusters) == 1
     assert final_clusters[0].true_call_final is None
+
+
+def test_refine_truth_updates_labeled_clusters_in_place():
+    """Refinement should reuse LabeledCluster objects instead of wrapping copies."""
+    config = AnalysisConfig()
+    base_time = datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    spots = [create_spot(base_time, 7000000.0, dx_call="K3LR")]
+    cluster = Cluster(
+        key=ClusterKey(band="40m", mode="CW", freq_bin=14000, time_bin=1000),
+        spots=spots,
+    )
+    labeled = LabeledCluster(cluster=cluster, provisional_true_call="K3LR")
+
+    result = refine_truth([labeled], stable_bins={}, config=config)
+
+    assert result[0] is labeled
+    assert labeled.true_call_final == "K3LR"

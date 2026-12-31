@@ -7,7 +7,13 @@ import pandas as pd
 import pytest
 from hypothesis import given, strategies as st, assume
 
-from rbn_train.io import resolve_input_paths, load_spots, normalize_spot
+from rbn_train.io import (
+    resolve_input_paths,
+    load_spots,
+    normalize_spot,
+    _format_elapsed,
+    _build_load_progress_line,
+)
 from rbn_train.config import AnalysisConfig
 from rbn_train.types import Spot
 
@@ -216,11 +222,11 @@ def test_resolve_input_paths_directory():
         
         paths = resolve_input_paths(tmpdir)
         
-        # Should only return CSV files, sorted
-        assert len(paths) == 2
+        # Should return CSV and TXT files, sorted
+        assert len(paths) == 3
         assert csv1 in paths
         assert csv2 in paths
-        assert txt1 not in paths
+        assert txt1 in paths
         assert paths == sorted(paths)
 
 
@@ -255,7 +261,7 @@ def test_resolve_input_paths_no_files():
     """Test that resolve_input_paths raises error when no files found."""
     with tempfile.TemporaryDirectory() as tmpdir:
         # Empty directory
-        with pytest.raises(ValueError, match="No CSV files found"):
+        with pytest.raises(ValueError, match="No CSV/text files or archives found"):
             resolve_input_paths(tmpdir)
 
 
@@ -317,6 +323,86 @@ def test_normalize_spot_empty_skimmer():
     
     spot = normalize_spot(row, config)
     assert spot is None
+
+
+def test_format_elapsed():
+    assert _format_elapsed(5.7) == "00:05"
+    assert _format_elapsed(65.0) == "01:05"
+    assert _format_elapsed(3661.0) == "01:01:01"
+
+
+def test_build_load_progress_line():
+    line = _build_load_progress_line(
+        file_idx=3,
+        total_files=10,
+        file_name="20251129.csv",
+        chunk_count=12,
+        file_spots=345678,
+        total_spots=1234567,
+        elapsed_seconds=123.4,
+        spinner_char="|",
+    )
+
+    assert "file 3/10" in line
+    assert "20251129.csv" in line
+    assert "chunk 12" in line
+    assert "file spots 345,678" in line
+    assert "total spots 1,234,567" in line
+    assert "elapsed 02:03" in line
+
+
+def test_normalize_spot_interns_mode_band_and_skimmer():
+    """Low-cardinality fields should be interned to reduce duplicate strings."""
+    config = AnalysisConfig(modes=["CW"])
+
+    row1 = pd.Series({
+        'timestamp': '2023-01-01 12:00:00',
+        'band': '40m',
+        'mode': 'cw',
+        'skimmer': 'VE3EID-1',
+        'dx_call': 'K3LR',
+        'snr_db': 10.0,
+        'freq_hz': 7000000.0,
+    })
+    row2 = pd.Series({
+        'timestamp': '2023-01-01 12:01:00',
+        'band': '40m',
+        'mode': 'CW',
+        'skimmer': 'VE3EID-1',
+        'dx_call': 'W1AW',
+        'snr_db': 12.0,
+        'freq_hz': 7000100.0,
+    })
+
+    spot1 = normalize_spot(row1, config)
+    spot2 = normalize_spot(row2, config)
+
+    assert spot1 is not None
+    assert spot2 is not None
+    assert spot1.mode is spot2.mode
+    assert spot1.band is spot2.band
+    assert spot1.skimmer is spot2.skimmer
+
+
+@pytest.mark.parametrize("rows", [10, 6000])  # row-by-row and vectorized loading
+@pytest.mark.parametrize("column", ["callsign", "band", "dx", "tx_mode", "db", "freq", "date"])
+def test_blank_field_skips_only_its_row(tmp_path, rows, column):
+    """One blank cell must not lose the other rows of the file."""
+    good = {
+        'callsign': 'W1AA', 'band': '20m', 'dx': 'K3LR', 'tx_mode': 'CW',
+        'db': '15', 'freq': '14025.0', 'date': '11/14/2026 12:00',
+    }
+    data = pd.DataFrame([good] * rows)
+    data.loc[1, column] = ''
+    path = tmp_path / "spots.csv"
+    data.to_csv(path, index=False)
+
+    spots = load_spots([path], AnalysisConfig(modes=["CW"]))
+
+    assert len(spots) == rows - 1
+    assert {(s.skimmer, s.band, s.dx_call, s.freq_hz, s.snr_db) for s in spots} == {
+        ('W1AA', '20m', 'K3LR', 14025000.0, 15.0)
+    }
 
 
 def test_load_spots_integration():

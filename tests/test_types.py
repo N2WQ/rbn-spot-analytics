@@ -126,3 +126,46 @@ def test_stability_key_hashable():
     # Should work as dictionary keys
     d = {key1: "value1", key3: "value3"}
     assert d[key2] == "value1"  # key2 equals key1
+
+
+def test_dataclasses_use_slots_for_core_types():
+    """Core pipeline types should avoid per-instance __dict__ allocations."""
+    ts = datetime(2023, 1, 1, 0, 0, tzinfo=timezone.utc)
+    spot = Spot(
+        timestamp=ts,
+        freq_hz=7000000.0,
+        band="40m",
+        mode="CW",
+        skimmer="SKIMMER1",
+        dx_call="K3LR",
+        snr_db=10.0,
+    )
+    key = ClusterKey(band="40m", mode="CW", freq_bin=14000, time_bin=1000)
+    cluster = Cluster(key=key, spots=[spot])
+    labeled = LabeledCluster(cluster=cluster, provisional_true_call="K3LR")
+    stability_key = StabilityKey(band="40m", mode="CW", freq_bin=7000)
+    stable_bin = StableBin(key=stability_key, stable_call="K3LR")
+    final_cluster = FinalCluster(cluster=cluster, true_call_final="K3LR")
+
+    for obj in (spot, key, cluster, labeled, stability_key, stable_bin, final_cluster):
+        assert not hasattr(obj, "__dict__")
+
+
+def test_labeled_cluster_final_truth_defaults_to_none():
+    ts = datetime(2023, 1, 1, 0, 0, tzinfo=timezone.utc)
+    spot = Spot(
+        timestamp=ts,
+        freq_hz=7000000.0,
+        band="40m",
+        mode="CW",
+        skimmer="SKIMMER1",
+        dx_call="K3LR",
+        snr_db=10.0,
+    )
+    cluster = Cluster(
+        key=ClusterKey(band="40m", mode="CW", freq_bin=14000, time_bin=1000),
+        spots=[spot],
+    )
+    labeled = LabeledCluster(cluster=cluster, provisional_true_call="K3LR")
+
+    assert labeled.true_call_final is None

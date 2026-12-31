@@ -18,7 +18,7 @@ from rbn_train.confusion import (
 )
 from rbn_train.priors import Priors, export_priors
 from rbn_train.config import AnalysisConfig
-from rbn_train.types import Spot, Cluster, ClusterKey, FinalCluster
+from rbn_train.types import Spot, Cluster, ClusterKey, LabeledCluster
 
 
 def create_spot(timestamp, freq_hz, band="40m", mode="CW", skimmer="TEST", dx_call="K3LR", snr_db=10.0):
@@ -176,7 +176,7 @@ def test_build_confusion_and_priors_integration():
     config = AnalysisConfig(modes=["CW"], snr_bands=[-999.0, 0.0, 10.0, 999.0])
     base_time = datetime(2023, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
     
-    # Create final clusters
+    # Create refined clusters
     spots = [
         create_spot(base_time, 7000000.0, mode="CW", dx_call="K3LR", snr_db=5.0),
         create_spot(base_time, 7000000.0, mode="CW", dx_call="K3LR", snr_db=5.0),
@@ -185,7 +185,9 @@ def test_build_confusion_and_priors_integration():
         key=ClusterKey(band="40m", mode="CW", freq_bin=14000, time_bin=1000),
         spots=spots
     )
-    final_clusters = [FinalCluster(cluster=cluster, true_call_final="K3LR")]
+    final_clusters = [
+        LabeledCluster(cluster=cluster, provisional_true_call="K3LR", true_call_final="K3LR")
+    ]
     
     confusion, priors, alphabet = build_confusion_and_priors(final_clusters, config)
     

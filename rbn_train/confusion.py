@@ -10,7 +10,7 @@ import json
 import numpy as np
 
 from rbn_train.config import AnalysisConfig
-from rbn_train.types import FinalCluster
+from rbn_train.types import LabeledCluster
 
 logger = logging.getLogger(__name__)
 
@@ -215,12 +215,12 @@ def align_calls(true_call: str, obs_call: str) -> List[EditOp]:
     return operations
 
 
-def build_confusion_and_priors(final_clusters: List[FinalCluster],
+def build_confusion_and_priors(refined_clusters: List[LabeledCluster],
                                config: AnalysisConfig) -> Tuple[ConfusionCounts, 'Priors', Alphabet]:
-    """Generate confusion matrices and priors from final clusters.
+    """Generate confusion matrices and priors from refined clusters.
     
     Args:
-        final_clusters: List of FinalCluster objects
+        refined_clusters: List of LabeledCluster objects with true_call_final
         config: Analysis configuration
         
     Returns:
@@ -246,19 +246,19 @@ def build_confusion_and_priors(final_clusters: List[FinalCluster],
     # Initialize priors
     priors = Priors(counts={})
     
-    # Process each final cluster
-    for fc in final_clusters:
-        if fc.true_call_final is None:
+    # Process each refined cluster
+    for labeled_cluster in refined_clusters:
+        if labeled_cluster.true_call_final is None:
             continue
         
         # Normalize true call
-        true_call_norm = normalize_call(fc.true_call_final, alphabet)
+        true_call_norm = normalize_call(labeled_cluster.true_call_final, alphabet)
         
         # Update priors
         priors.counts[true_call_norm] = priors.counts.get(true_call_norm, 0) + 1
         
         # Process each spot in cluster
-        for spot in fc.cluster.spots:
+        for spot in labeled_cluster.cluster.spots:
             # Get mode index
             if spot.mode not in mode_index:
                 continue
@@ -332,17 +332,17 @@ def export_confusion_model(confusion: ConfusionCounts,
 
 
 # Worker function for parallel processing (must be at module level for pickling)
-def _build_confusion_batch(args: Tuple[List[FinalCluster], dict]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, int]]:
-    """Process a batch of final clusters for confusion model building.
+def _build_confusion_batch(args: Tuple[List[LabeledCluster], dict]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, int]]:
+    """Process a batch of refined clusters for confusion model building.
 
     Args:
-        args: Tuple of (final_clusters, params_dict) where params_dict contains
+        args: Tuple of (refined_clusters, params_dict) where params_dict contains
               alphabet_chars, unknown_char, mode_index, snr_bands
 
     Returns:
         Tuple of (sub_counts, del_counts, ins_counts, prior_counts)
     """
-    final_clusters, params = args
+    refined_clusters, params = args
 
     # Reconstruct alphabet
     chars = list(params['alphabet_chars'])
@@ -368,19 +368,19 @@ def _build_confusion_batch(args: Tuple[List[FinalCluster], dict]) -> Tuple[np.nd
     ins_counts = np.zeros((num_modes, num_bands, num_chars), dtype=np.int64)
     prior_counts: Dict[str, int] = {}
 
-    # Process each final cluster
-    for fc in final_clusters:
-        if fc.true_call_final is None:
+    # Process each refined cluster
+    for labeled_cluster in refined_clusters:
+        if labeled_cluster.true_call_final is None:
             continue
 
         # Normalize true call
-        true_call_norm = normalize_call(fc.true_call_final, alphabet)
+        true_call_norm = normalize_call(labeled_cluster.true_call_final, alphabet)
 
         # Update priors
         prior_counts[true_call_norm] = prior_counts.get(true_call_norm, 0) + 1
 
         # Process each spot in cluster
-        for spot in fc.cluster.spots:
+        for spot in labeled_cluster.cluster.spots:
             # Get mode index
             if spot.mode not in mode_index:
                 continue
@@ -420,7 +420,7 @@ def _build_confusion_batch(args: Tuple[List[FinalCluster], dict]) -> Tuple[np.nd
 
 
 def build_confusion_and_priors_parallel(
-    final_clusters: List[FinalCluster],
+    refined_clusters: List[LabeledCluster],
     config: AnalysisConfig,
     workers: int = 1,
     chunk_size: int = 1000
@@ -431,7 +431,7 @@ def build_confusion_and_priors_parallel(
     then merges partial counts.
 
     Args:
-        final_clusters: List of FinalCluster objects
+        refined_clusters: List of LabeledCluster objects with true_call_final
         config: Analysis configuration
         workers: Number of worker processes
         chunk_size: Number of clusters per worker batch
@@ -442,10 +442,10 @@ def build_confusion_and_priors_parallel(
     from rbn_train.priors import Priors
 
     # Sequential processing for single worker or empty input
-    if workers <= 1 or not final_clusters:
-        return build_confusion_and_priors(final_clusters, config)
+    if workers <= 1 or not refined_clusters:
+        return build_confusion_and_priors(refined_clusters, config)
 
-    logger.info(f"Building confusion model for {len(final_clusters)} clusters with {workers} workers")
+    logger.info(f"Building confusion model for {len(refined_clusters)} clusters with {workers} workers")
 
     from concurrent.futures import ProcessPoolExecutor
 
@@ -465,10 +465,10 @@ def build_confusion_and_priors_parallel(
         'num_bands': len(config.snr_bands) - 1,
     }
 
-    # Split final_clusters into batches
+    # Split refined clusters into batches
     batches = []
-    for i in range(0, len(final_clusters), chunk_size):
-        batch = final_clusters[i:i + chunk_size]
+    for i in range(0, len(refined_clusters), chunk_size):
+        batch = refined_clusters[i:i + chunk_size]
         batches.append((batch, params))
 
     logger.debug(f"Split into {len(batches)} batches of up to {chunk_size} clusters each")

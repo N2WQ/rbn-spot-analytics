@@ -140,6 +140,7 @@ After processing, you'll find these files in your output directory:
 | `spotter_reliability.json` | Full reliability data with band/mode breakdowns |
 | `spotter_reliability.txt` | Simple format: `SKIMMER RELIABILITY` |
 | `spotter_reliability_cw.txt` | CW-only reliability scores |
+| `spotter_reliability_cw_near_miss.txt` | CW scores for GoCluster, based on one-letter misses |
 | `spotter_reliability_rtty.txt` | RTTY-only reliability scores |
 
 ### Band/Segment Priors
@@ -157,7 +158,7 @@ For most users, the defaults work well. Create `config.json` only if you need to
 ```json
 {
   "modes": ["CW", "RTTY"],
-  "min_spotter_spots": 100,
+  "min_spotter_spots": 1000,
   "workers": 0
 }
 ```
@@ -199,6 +200,45 @@ W3LPL 0.97
 N0RZA 0.90
 K1TTT 0.85
 ```
+
+**spotter_reliability_cw_near_miss.txt** has the same layout but a different score:
+right copies / (right copies + one-letter misses). `spotter_reliability_cw.txt`
+counts every disagreement as a mistake, even when the skimmer heard another
+station on the same frequency. GoCluster uses the new file together with
+`cw_established_call_enabled: true`. A score of `1.0000` can also mean that the
+skimmer has too few CW spots to be scored.
+
+### Refreshing GoCluster's CW scores
+
+1. Make a data folder under `rbn_logs/`. Put the RBN daily files in its `archives`
+   folder as `YYYYMMDD.zip`, and list them in `selection.json`, for example
+   `[{"rank": 1, "date": "20261114"}, ...]`. Ranks start at 1, and every rank
+   needs 13 days. Each round trains on all ranks up to its own, so the last round
+   uses every day. Then run, from this folder:
+
+   ```bash
+   python retrain/train.py rbn_logs/YOUR_FOLDER
+   python retrain/verify.py rbn_logs/YOUR_FOLDER
+   ```
+
+   Keep the default `min_spotter_spots` of 1000. The new files are in the last
+   `round-N` folder. Use a new data folder for each retrain: finished rounds and
+   cached days are not computed again.
+2. Add every skimmer in GoCluster's `spotter_reliability.txt` or
+   `spotter_reliability_cw.txt` that the new file lacks, with the score `1.0000`.
+   Without this step GoCluster falls back to that skimmer's old general score and
+   may ignore its spots.
+3. Compare the result with the file GoCluster ships now: names added or missing,
+   and scores that move across 0.95. GoCluster ignores a skimmer whose score,
+   rounded to three decimals, is below that.
+4. Replay it against the file GoCluster ships now, on days that were not in the
+   training. GoCluster's `scripts/research/call-correction-v19` shows the method,
+   but do not reuse its days (2025-11-29 and 2025-11-30) if the retrain included
+   them. This is a change of its own there, with its own approval and pass limits.
+5. In the header, replace the line that starts with "First add" by the training
+   dates. Then copy the file to
+   `data/rbn/priors/spotter_reliability_cw_near_miss.txt` in GoCluster.
+   Never copy it over `spotter_reliability_cw.txt`.
 
 **call_quality_priors.txt**:
 ```

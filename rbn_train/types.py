@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import List, Optional
 
 
-@dataclass
+@dataclass(slots=True)
 class Spot:
     """A single RBN observation record.
     
@@ -21,7 +21,7 @@ class Spot:
     snr_db: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ClusterKey:
     """Immutable key for grouping spots into micro-clusters.
     
@@ -34,7 +34,7 @@ class ClusterKey:
     time_bin: int
 
 
-@dataclass
+@dataclass(slots=True)
 class Cluster:
     """A collection of spots grouped by ClusterKey.
     
@@ -45,18 +45,21 @@ class Cluster:
     spots: List[Spot]
 
 
-@dataclass
+@dataclass(slots=True)
 class LabeledCluster:
     """A cluster with an assigned provisional true callsign.
     
     The provisional_true_call is determined by skimmer consensus
-    within the micro-cluster.
+    within the micro-cluster. true_call_final is assigned later
+    during stability refinement and reuses the same object to avoid
+    duplicating per-cluster wrappers at large scale.
     """
     cluster: Cluster
     provisional_true_call: Optional[str]
+    true_call_final: Optional[str] = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class StabilityKey:
     """Immutable key for grouping clusters into stability bins.
     
@@ -68,7 +71,7 @@ class StabilityKey:
     freq_bin: int
 
 
-@dataclass
+@dataclass(slots=True)
 class StableBin:
     """A collection of clusters in a stability bin with validated callsign.
     
@@ -79,7 +82,7 @@ class StableBin:
     stable_call: Optional[str]
 
 
-@dataclass
+@dataclass(slots=True)
 class FinalCluster:
     """A cluster with refined true callsign after stability analysis.
     

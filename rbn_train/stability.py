@@ -6,7 +6,7 @@ from dataclasses import asdict
 from typing import Dict, List, Optional, Tuple
 
 from rbn_train.config import AnalysisConfig
-from rbn_train.types import LabeledCluster, StabilityKey, StableBin, FinalCluster, Cluster
+from rbn_train.types import LabeledCluster, StabilityKey, StableBin
 
 logger = logging.getLogger(__name__)
 
@@ -165,7 +165,7 @@ def compute_stable_calls(bins: Dict[StabilityKey, List[LabeledCluster]],
 
 def refine_truth(labeled_clusters: List[LabeledCluster],
                 stable_bins: Dict[StabilityKey, StableBin],
-                config: AnalysisConfig) -> List[FinalCluster]:
+                config: AnalysisConfig) -> List[LabeledCluster]:
     """Refine provisional truth using stability analysis.
     
     Combines provisional truth with stability validation and Levenshtein
@@ -177,103 +177,88 @@ def refine_truth(labeled_clusters: List[LabeledCluster],
         config: Analysis configuration
         
     Returns:
-        List of FinalCluster objects with true_call_final assigned
+        The same labeled_clusters list with true_call_final assigned in place.
     """
-    final_clusters = []
-    
     for labeled_cluster in labeled_clusters:
-        # If no provisional truth, final truth is also None
-        if labeled_cluster.provisional_true_call is None:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=None,
-            ))
-            continue
-        
-        # Compute center frequency and stability key
-        spots = labeled_cluster.cluster.spots
-        if not spots:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=labeled_cluster.provisional_true_call,
-            ))
-            continue
-        
-        center_freq_hz = sum(spot.freq_hz for spot in spots) / len(spots)
-        freq_bin = int(center_freq_hz) // config.stability_freq_bin_hz
-        
-        stability_key = StabilityKey(
-            band=labeled_cluster.cluster.key.band,
-            mode=labeled_cluster.cluster.key.mode,
-            freq_bin=freq_bin,
-        )
-        
-        # Look up stability bin
-        stable_bin = stable_bins.get(stability_key)
-        
-        # If no stability bin or no stable call, use provisional truth
-        if stable_bin is None or stable_bin.stable_call is None:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=labeled_cluster.provisional_true_call,
-            ))
-            continue
-        
-        stable_call = stable_bin.stable_call
-        provisional_call = labeled_cluster.provisional_true_call
-        
-        # If stable call equals provisional call, use it
-        if stable_call == provisional_call:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=provisional_call,
-            ))
-            continue
-        
-        # Get all decoded calls in cluster
-        decoded_calls = {spot.dx_call for spot in spots}
-        
-        # If stable call appears in decoded calls, use it
-        if stable_call in decoded_calls:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=stable_call,
-            ))
-            continue
-        
-        # Check Levenshtein distance to decoded calls
-        min_distance = min(
-            levenshtein_distance(stable_call, decoded_call)
-            for decoded_call in decoded_calls
+        labeled_cluster.true_call_final = _refine_cluster_truth(
+            labeled_cluster=labeled_cluster,
+            stable_bins=stable_bins,
+            config=config,
         )
 
-        # If distance <= 2, use stable call
-        if min_distance <= 2:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=stable_call,
-            ))
-        else:
-            # Otherwise, fall back to provisional truth
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=provisional_call,
-            ))
+    return labeled_clusters
 
-    return final_clusters
+
+def _refine_cluster_truth(
+    labeled_cluster: LabeledCluster,
+    stable_bins: Dict[StabilityKey, StableBin],
+    config: AnalysisConfig,
+) -> Optional[str]:
+    """Compute final truth for a single labeled cluster."""
+    # If no provisional truth, final truth is also None
+    if labeled_cluster.provisional_true_call is None:
+        return None
+
+    # Compute center frequency and stability key
+    spots = labeled_cluster.cluster.spots
+    if not spots:
+        return labeled_cluster.provisional_true_call
+
+    center_freq_hz = sum(spot.freq_hz for spot in spots) / len(spots)
+    freq_bin = int(center_freq_hz) // config.stability_freq_bin_hz
+
+    stability_key = StabilityKey(
+        band=labeled_cluster.cluster.key.band,
+        mode=labeled_cluster.cluster.key.mode,
+        freq_bin=freq_bin,
+    )
+
+    # Look up stability bin
+    stable_bin = stable_bins.get(stability_key)
+
+    # If no stability bin or no stable call, use provisional truth
+    if stable_bin is None or stable_bin.stable_call is None:
+        return labeled_cluster.provisional_true_call
+
+    stable_call = stable_bin.stable_call
+    provisional_call = labeled_cluster.provisional_true_call
+
+    # If stable call equals provisional call, use it
+    if stable_call == provisional_call:
+        return provisional_call
+
+    # Get all decoded calls in cluster
+    decoded_calls = {spot.dx_call for spot in spots}
+
+    # If stable call appears in decoded calls, use it
+    if stable_call in decoded_calls:
+        return stable_call
+
+    # Check Levenshtein distance to decoded calls
+    min_distance = min(
+        levenshtein_distance(stable_call, decoded_call)
+        for decoded_call in decoded_calls
+    )
+
+    # If distance <= 2, use stable call; otherwise fall back.
+    if min_distance <= 2:
+        return stable_call
+    return provisional_call
 
 
 # Worker function for parallel processing (must be at module level for pickling)
-def _refine_cluster_batch(args: Tuple[List[LabeledCluster], dict, dict]) -> List[FinalCluster]:
+def _refine_cluster_batch(
+    args: Tuple[List[Tuple[int, LabeledCluster]], dict, dict]
+) -> List[Tuple[int, Optional[str]]]:
     """Process a batch of labeled clusters for truth refinement.
 
     Args:
-        args: Tuple of (labeled_clusters, stable_bins_serialized, config_dict)
+        args: Tuple of (indexed_labeled_clusters, stable_bins_serialized, config_dict)
 
     Returns:
-        List of FinalCluster objects
+        List of (cluster_index, true_call_final)
     """
-    labeled_clusters, stable_bins_serialized, config_dict = args
+    indexed_clusters, stable_bins_serialized, config_dict = args
     config = AnalysisConfig(**config_dict)
 
     # Reconstruct stable_bins from serialized form
@@ -282,88 +267,21 @@ def _refine_cluster_batch(args: Tuple[List[LabeledCluster], dict, dict]) -> List
         key = StabilityKey(*key_tuple)
         stable_bins[key] = StableBin(key=key, stable_call=stable_call)
 
-    final_clusters = []
+    results: List[Tuple[int, Optional[str]]] = []
 
-    for labeled_cluster in labeled_clusters:
-        # If no provisional truth, final truth is also None
-        if labeled_cluster.provisional_true_call is None:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=None,
-            ))
-            continue
-
-        # Compute center frequency and stability key
-        spots = labeled_cluster.cluster.spots
-        if not spots:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=labeled_cluster.provisional_true_call,
-            ))
-            continue
-
-        center_freq_hz = sum(spot.freq_hz for spot in spots) / len(spots)
-        freq_bin = int(center_freq_hz) // config.stability_freq_bin_hz
-
-        stability_key = StabilityKey(
-            band=labeled_cluster.cluster.key.band,
-            mode=labeled_cluster.cluster.key.mode,
-            freq_bin=freq_bin,
+    for cluster_index, labeled_cluster in indexed_clusters:
+        results.append(
+            (
+                cluster_index,
+                _refine_cluster_truth(
+                    labeled_cluster=labeled_cluster,
+                    stable_bins=stable_bins,
+                    config=config,
+                ),
+            )
         )
 
-        # Look up stability bin
-        stable_bin = stable_bins.get(stability_key)
-
-        # If no stability bin or no stable call, use provisional truth
-        if stable_bin is None or stable_bin.stable_call is None:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=labeled_cluster.provisional_true_call,
-            ))
-            continue
-
-        stable_call = stable_bin.stable_call
-        provisional_call = labeled_cluster.provisional_true_call
-
-        # If stable call equals provisional call, use it
-        if stable_call == provisional_call:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=provisional_call,
-            ))
-            continue
-
-        # Get all decoded calls in cluster
-        decoded_calls = {spot.dx_call for spot in spots}
-
-        # If stable call appears in decoded calls, use it
-        if stable_call in decoded_calls:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=stable_call,
-            ))
-            continue
-
-        # Check Levenshtein distance to decoded calls
-        min_distance = min(
-            levenshtein_distance(stable_call, decoded_call)
-            for decoded_call in decoded_calls
-        )
-
-        # If distance <= 2, use stable call
-        if min_distance <= 2:
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=stable_call,
-            ))
-        else:
-            # Otherwise, fall back to provisional truth
-            final_clusters.append(FinalCluster(
-                cluster=labeled_cluster.cluster,
-                true_call_final=provisional_call,
-            ))
-
-    return final_clusters
+    return results
 
 
 def refine_truth_parallel(
@@ -372,7 +290,7 @@ def refine_truth_parallel(
     config: AnalysisConfig,
     workers: int = 1,
     chunk_size: int = 1000
-) -> List[FinalCluster]:
+) -> List[LabeledCluster]:
     """Refine provisional truth using stability analysis (parallel version).
 
     Uses multiprocessing to distribute cluster processing across workers.
@@ -385,7 +303,7 @@ def refine_truth_parallel(
         chunk_size: Number of clusters per worker batch
 
     Returns:
-        List of FinalCluster objects with true_call_final assigned
+        The same labeled_clusters list with true_call_final assigned in place.
     """
     if not labeled_clusters:
         return []
@@ -407,10 +325,11 @@ def refine_truth_parallel(
         key_tuple = (key.band, key.mode, key.freq_bin)
         stable_bins_serialized[key_tuple] = stable_bin.stable_call
 
-    # Split labeled_clusters into batches
+    # Split labeled_clusters into indexed batches so workers can return compact
+    # (index, final_call) tuples instead of duplicating full wrappers.
     batches = []
     for i in range(0, len(labeled_clusters), chunk_size):
-        batch = labeled_clusters[i:i + chunk_size]
+        batch = list(enumerate(labeled_clusters[i:i + chunk_size], start=i))
         batches.append((batch, stable_bins_serialized, config_dict))
 
     logger.debug(f"Split into {len(batches)} batches of up to {chunk_size} clusters each")
@@ -419,10 +338,10 @@ def refine_truth_parallel(
     with ProcessPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(_refine_cluster_batch, batches))
 
-    # Flatten results
-    all_final = []
+    # Apply worker results back onto the original list.
     for batch_result in results:
-        all_final.extend(batch_result)
+        for cluster_index, true_call_final in batch_result:
+            labeled_clusters[cluster_index].true_call_final = true_call_final
 
-    logger.info(f"Completed parallel refinement of {len(all_final)} clusters")
-    return all_final
+    logger.info(f"Completed parallel refinement of {len(labeled_clusters)} clusters")
+    return labeled_clusters
